@@ -8,6 +8,8 @@ const DEFAULT_S3_REQUEST_TIMEOUT_MS = 180000;
 const DEFAULT_S3_COPY_TIMEOUT_MS = 270000;
 const DEFAULT_CACHE_CONTROL = "public, max-age=600, s-maxage=86400";
 const DEFAULT_STAGE_PREFIX = "staging/secondary-sync";
+const ACTIVE_SYNC_LEASE_KEY = "_sync/active-sync.json";
+const DEFAULT_LEASE_TTL_MS = 30 * 60 * 1000;
 const ALIAS_ROLLBACK_SUFFIX = ".rollback";
 const DEFAULT_STAGE_GRACE_HOURS = 2;
 
@@ -66,6 +68,14 @@ export class NonRetryableMirrorError extends Error {
   }
 }
 
+export class SupersededMirrorError extends NonRetryableMirrorError {
+  constructor(message = "Sync superseded by a newer release.") {
+    const text = String(message);
+    super(text.startsWith("[SUPERSEDED]") ? text : `[SUPERSEDED] ${text}`);
+    this.name = "SupersededMirrorError";
+  }
+}
+
 export async function handleApiRequest(request, env) {
   const url = new URL(request.url);
 
@@ -98,7 +108,10 @@ export async function handleApiRequest(request, env) {
 
   if (request.method === "GET" && url.pathname === "/sync/plan") {
     const source = await discoverSourceManifest(env, url.searchParams.get("releaseTag") || "");
-    const plan = buildObjectPlan(source.manifest, source.releaseTag);
+    const plan = buildObjectPlan(source.manifest, source.releaseTag, {
+      secondaryPrefix: env.SECONDARY_S3_PREFIX || "",
+      manifestSize: source.manifestSize,
+    });
     return jsonResponse({
       ok: true,
       releaseTag: source.releaseTag,
@@ -125,6 +138,7 @@ export async function startSync(env, params = {}) {
 
   const payload = {
     releaseTag: source.releaseTag,
+    expectedManifestSha256: source.manifestSha256,
     force,
     requestedAt: new Date().toISOString(),
   };
@@ -187,9 +201,10 @@ export async function reconcileSync(env, params = {}) {
   const force = Boolean(params.force);
   const source = await discoverSourceManifest(env, params.releaseTag || "");
   const s3 = createS3Client(env);
+  const manifestAliasKey = withSecondaryPrefix("latest/manifest", env.SECONDARY_S3_PREFIX || "");
   let secondaryManifest = null;
   try {
-    secondaryManifest = await s3.getObjectText("latest/manifest");
+    secondaryManifest = await s3.getObjectText(manifestAliasKey);
   } catch (error) {
     if (!String(error.message || "").includes("HTTP 404")) {
       console.error(
@@ -291,13 +306,23 @@ export async function workflowStatus(env, id) {
   };
 }
 
-export async function discoverSourceManifest(env, releaseTagOverride = "") {
+export async function discoverSourceManifest(
+  env,
+  releaseTagOverride = "",
+  expectedManifestSha256 = "",
+) {
   assertR2Binding(env);
   const manifestObject = await env.GLOBAL_R2.get("latest/manifest");
   if (!manifestObject) {
     throw new NonRetryableMirrorError("R2 latest/manifest is missing.");
   }
-  const manifestText = await manifestObject.text();
+  const { manifestBytes, manifestText } = await readManifestBytesAndText(manifestObject);
+  const manifestSha256 = await sha256Hex(manifestBytes);
+  if (expectedManifestSha256 && manifestSha256 !== expectedManifestSha256) {
+    throw new SupersededMirrorError(
+      `Queued sync manifest ${expectedManifestSha256} was superseded by ${manifestSha256}.`,
+    );
+  }
   const manifest = JSON.parse(manifestText);
   const releaseTag = releaseTagOverride || deriveReleaseTag(manifest);
   if (!releaseTag) {
@@ -307,11 +332,14 @@ export async function discoverSourceManifest(env, releaseTagOverride = "") {
     releaseTag,
     manifest,
     manifestText,
-    manifestSha256: await sha256Hex(manifestText),
+    manifestSha256,
+    manifestSize: manifestBytes.byteLength,
+    manifestEtag: manifestObject.etag || "",
   };
 }
 
-export function buildObjectPlan(manifest, releaseTag) {
+export function buildObjectPlan(manifest, releaseTag, options = {}) {
+  const secondaryPrefix = options.secondaryPrefix || "";
   const sources = manifest?.sources || {};
   const items = [];
 
@@ -324,11 +352,12 @@ export function buildObjectPlan(manifest, releaseTag) {
       id: target.id,
       sourceKey: target.sourceKey,
       stageRelativeKey: target.stageRelativeKey,
-      aliasKeys: [target.sourceKey],
+      aliasKeys: [withSecondaryPrefix(target.sourceKey, secondaryPrefix)],
       filename: target.filename,
       contentType: target.contentType,
       role: "installer",
       required: true,
+      manifestSize: optionalPositiveInt(entry.contentLength),
     });
   }
 
@@ -336,27 +365,82 @@ export function buildObjectPlan(manifest, releaseTag) {
     id: "checksums",
     sourceKey: "latest/checksums",
     stageRelativeKey: "checksums",
-    aliasKeys: ["latest/checksums"],
+    aliasKeys: [withSecondaryPrefix("latest/checksums", secondaryPrefix)],
     filename: "SHA256SUMS.txt",
     contentType: "text/plain; charset=utf-8",
     role: "checksums",
     required: true,
+    manifestSize: null,
   });
 
   addItem(items, {
     id: "manifest",
     sourceKey: "latest/manifest",
     stageRelativeKey: "manifest",
-    aliasKeys: ["latest/manifest"],
+    aliasKeys: [withSecondaryPrefix("latest/manifest", secondaryPrefix)],
     filename: "release-manifest.json",
     contentType: "application/json",
     role: "manifest",
     required: true,
+    manifestSize: optionalPositiveInt(options.manifestSize),
   });
 
   return {
     releaseTag,
     items,
+  };
+}
+
+export async function snapshotPlanSources(env, plan, source) {
+  assertR2Binding(env);
+  const snapshottedItems = [];
+
+  for (const item of plan.items) {
+    const head = await headR2Object(env, item.sourceKey);
+    if (!head) {
+      if (item.sourceKey === "latest/manifest") {
+        throw new SupersededMirrorError("R2 latest/manifest disappeared while snapshotting plan.");
+      }
+      if (item.required) {
+        throw new NonRetryableMirrorError(`R2 source object is missing: ${item.sourceKey}`);
+      }
+      snapshottedItems.push({ ...item, expectedSize: null, expectedEtag: "" });
+      continue;
+    }
+
+    if (item.sourceKey === "latest/manifest") {
+      if (
+        (source?.manifestSize !== undefined && head.size !== source.manifestSize) ||
+        (source?.manifestEtag && head.etag && head.etag !== source.manifestEtag)
+      ) {
+        throw new SupersededMirrorError(
+          "R2 latest/manifest changed while snapshotting planned objects.",
+        );
+      }
+    }
+
+    if (item.manifestSize !== null && item.manifestSize !== undefined && head.size !== item.manifestSize) {
+      throw new SupersededMirrorError(
+        `R2 object ${item.sourceKey} size (${head.size}) mismatches manifest (${item.manifestSize}).`,
+      );
+    }
+
+    const etagSuffix = fnv1a(head.etag || String(head.size));
+    snapshottedItems.push({
+      ...item,
+      stageKey: item.stageKey ? `${item.stageKey}-${etagSuffix}` : item.stageKey,
+      expectedSize: head.size,
+      expectedEtag: head.etag || "",
+    });
+  }
+
+  if (source?.manifestSha256) {
+    await verifyR2ManifestCurrent(env, source.manifestSha256);
+  }
+
+  return {
+    ...plan,
+    items: snapshottedItems,
   };
 }
 
@@ -369,22 +453,48 @@ function addItem(items, item) {
 
 export async function uploadObjectToStage(env, item, options = {}) {
   assertR2Binding(env);
+  const s3 = createS3Client(env);
+  if (options.fence) {
+    await verifySyncFence(env, s3, options.fence);
+  }
+
   const source = await headR2Object(env, item.sourceKey);
   if (!source) {
+    if (item.expectedSize !== undefined && item.expectedSize !== null) {
+      throw new SupersededMirrorError(`R2 source object disappeared during sync: ${item.sourceKey}`);
+    }
     if (item.required) {
       throw new NonRetryableMirrorError(`R2 source object is missing: ${item.sourceKey}`);
     }
     return { id: item.id, sourceKey: item.sourceKey, skipped: true, reason: "source missing" };
   }
 
-  const s3 = createS3Client(env);
+  if (item.expectedSize !== undefined && item.expectedSize !== null && source.size !== item.expectedSize) {
+    throw new SupersededMirrorError(
+      `R2 object size changed while syncing (${item.sourceKey}: expected ${item.expectedSize}, got ${source.size}).`,
+    );
+  }
+  if (item.expectedEtag && source.etag !== item.expectedEtag) {
+    throw new SupersededMirrorError(
+      `R2 object ETag changed while syncing (${item.sourceKey}: expected ${item.expectedEtag}, got ${source.etag || "missing"}).`,
+    );
+  }
+  if (item.manifestSize !== undefined && item.manifestSize !== null && source.size !== item.manifestSize) {
+    throw new SupersededMirrorError(
+      `R2 object size mismatches manifest (${item.sourceKey}: expected ${item.manifestSize}, got ${source.size}).`,
+    );
+  }
+
+  const expectedSize = item.expectedSize ?? source.size;
+  const expectedEtag = item.expectedEtag || source.etag || "";
+
   const existing = await s3.headObject(item.stageKey);
-  if (!options.forceUpload && existing?.contentLength === source.size) {
+  if (!options.forceUpload && existing?.contentLength === expectedSize) {
     return {
       id: item.id,
       sourceKey: item.sourceKey,
       stageKey: item.stageKey,
-      size: source.size,
+      size: expectedSize,
       skipped: true,
       reason: "stage object already exists with matching size",
     };
@@ -401,17 +511,25 @@ export async function uploadObjectToStage(env, item, options = {}) {
     options.minPartSizeBytes ?? 5 * 1024 * 1024,
   );
 
-  if (source.size <= singlePutMaxBytes) {
-    const data = await readR2ObjectRange(env, item.sourceKey, 0, source.size, source.etag);
+  if (expectedSize <= singlePutMaxBytes) {
+    const data = await readR2ObjectFull(env, item.sourceKey, expectedSize, expectedEtag);
     await s3.putObject(item.stageKey, data, item);
   } else {
-    await multipartUploadFromR2(env, s3, item, source.size, partSize, source.etag);
+    await multipartUploadFromR2(
+      env,
+      s3,
+      item,
+      expectedSize,
+      partSize,
+      expectedEtag,
+      options.fence || null,
+    );
   }
 
   const verified = await s3.headObject(item.stageKey);
-  if (!verified || verified.contentLength !== source.size) {
+  if (!verified || verified.contentLength !== expectedSize) {
     throw new Error(
-      `Secondary stage verification failed for ${item.stageKey}: expected ${source.size}, got ${verified?.contentLength ?? "missing"}.`,
+      `Secondary stage verification failed for ${item.stageKey}: expected ${expectedSize}, got ${verified?.contentLength ?? "missing"}.`,
     );
   }
 
@@ -419,21 +537,33 @@ export async function uploadObjectToStage(env, item, options = {}) {
     id: item.id,
     sourceKey: item.sourceKey,
     stageKey: item.stageKey,
-    size: source.size,
+    size: expectedSize,
     uploaded: true,
   };
 }
 
-export async function commitObjectToAliases(env, item) {
+export async function commitObjectToAliases(env, item, fence = null) {
   const s3 = createS3Client(env);
+  if (fence) {
+    await verifySyncFence(env, s3, fence);
+  }
   const source = await s3.headObject(item.stageKey);
   if (!source) {
     throw new Error(`Cannot commit missing stage object: ${item.stageKey}`);
   }
+  if (
+    item.expectedSize !== undefined &&
+    item.expectedSize !== null &&
+    source.contentLength !== item.expectedSize
+  ) {
+    throw new Error(
+      `Stage object size mismatch before commit for ${item.stageKey}: expected ${item.expectedSize}, got ${source.contentLength}.`,
+    );
+  }
 
   const aliases = [];
   for (const aliasKey of item.aliasKeys) {
-    await commitOneAlias(s3, item.stageKey, aliasKey, source.contentLength);
+    await commitOneAlias(env, s3, item.stageKey, aliasKey, source.contentLength, fence);
     aliases.push({ key: aliasKey, size: source.contentLength });
   }
 
@@ -449,13 +579,24 @@ export async function commitObjectToAliases(env, item) {
 // InternalError/502，所以别名只能先删后拷。删除会让已发布的别名短暂消失，因此
 // 先把旧对象复制成 .rollback 备份，复制或校验失败时还原，避免一次失败的发布把
 // 线上别名留成 404。
-async function commitOneAlias(s3, stageKey, aliasKey, expectedSize) {
+async function commitOneAlias(env, s3, stageKey, aliasKey, expectedSize, fence = null) {
+  if (fence) {
+    await verifySyncFence(env, s3, fence);
+  }
   const backupKey = `${aliasKey}${ALIAS_ROLLBACK_SUFFIX}`;
   const existing = await s3.headObject(aliasKey);
 
   if (existing) {
     await s3.deleteObject(backupKey);
     await s3.copyObject(aliasKey, backupKey, { expectedSize: existing.contentLength });
+    if (fence) {
+      try {
+        await verifySyncFence(env, s3, fence);
+      } catch (fenceError) {
+        await bestEffortDeleteObject(s3, backupKey);
+        throw fenceError;
+      }
+    }
     await s3.deleteObject(aliasKey);
   }
 
@@ -475,10 +616,23 @@ async function commitOneAlias(s3, stageKey, aliasKey, expectedSize) {
   await s3.deleteObject(backupKey);
 }
 
+async function bestEffortDeleteObject(s3, key) {
+  try {
+    await s3.deleteObject(key);
+  } catch {
+    // Best-effort cleanup only.
+  }
+}
+
 async function restoreAliasFromBackup(s3, aliasKey, backupKey) {
   try {
     const backup = await s3.headObject(backupKey);
     if (!backup) {
+      return;
+    }
+    const existingAlias = await s3.headObject(aliasKey);
+    if (existingAlias && existingAlias.contentLength > 0) {
+      await s3.deleteObject(backupKey);
       return;
     }
     await s3.deleteObject(aliasKey);
@@ -497,14 +651,14 @@ async function restoreAliasFromBackup(s3, aliasKey, backupKey) {
   }
 }
 
-export async function cleanupStageObjects(env, items) {
+export async function cleanupStageObjects(env, items, explicitStagePrefix = "") {
   const s3 = createS3Client(env);
   const deleted = [];
   for (const item of items) {
     await s3.deleteObject(item.stageKey);
     deleted.push(item.stageKey);
   }
-  const stagePrefix = stagePrefixFromItems(items);
+  const stagePrefix = cleanPrefix(explicitStagePrefix) || stagePrefixFromItems(items);
   if (stagePrefix) {
     for (const marker of [`${stagePrefix}/objects/`, `${stagePrefix}/`]) {
       await s3.deleteObject(marker);
@@ -517,13 +671,14 @@ export async function cleanupStageObjects(env, items) {
 function stagePrefixFromItems(items) {
   const first = items[0]?.stageKey || "";
   const marker = "/objects/";
-  const index = first.indexOf(marker);
+  const index = first.lastIndexOf(marker);
   return index === -1 ? "" : first.slice(0, index);
 }
 
 export async function pruneAbandonedStageObjects(env, keepStagePrefix = "", options = {}) {
   const s3 = createS3Client(env);
-  const stageRoot = `${cleanPrefix(env.SECONDARY_SYNC_STAGE_PREFIX || DEFAULT_STAGE_PREFIX)}/`;
+  const baseStage = resolveStageBasePrefix(env);
+  const stageRoot = `${withSecondaryPrefix(baseStage, env.SECONDARY_S3_PREFIX || "")}/`;
   const graceHours = parseNonNegativeInteger(
     options.graceHours ?? env.SECONDARY_SYNC_STAGE_GRACE_HOURS,
     DEFAULT_STAGE_GRACE_HOURS,
@@ -565,7 +720,8 @@ function isAbandonedStageEntry(key, timestamp, keepStagePrefix, cutoff) {
 export function decoratePlanWithStage(plan, instanceId, env = {}) {
   const safeTag = safeKeySegment(plan.releaseTag);
   const safeInstance = safeKeySegment(instanceId);
-  const stagePrefix = cleanPrefix(env.SECONDARY_SYNC_STAGE_PREFIX || DEFAULT_STAGE_PREFIX);
+  const baseStage = resolveStageBasePrefix(env);
+  const stagePrefix = withSecondaryPrefix(baseStage, env.SECONDARY_S3_PREFIX || "");
   const fullStagePrefix = `${stagePrefix}/${safeTag}/${safeInstance}`;
   return {
     ...plan,
@@ -575,6 +731,20 @@ export function decoratePlanWithStage(plan, instanceId, env = {}) {
       stageKey: `${fullStagePrefix}/objects/${flatStageName(item)}`,
     })),
   };
+}
+
+function resolveStageBasePrefix(env = {}) {
+  const candidate = cleanPrefix(env.SECONDARY_SYNC_STAGE_PREFIX);
+  if (
+    !candidate ||
+    candidate === "latest" ||
+    candidate.startsWith("latest/") ||
+    candidate === "_sync" ||
+    candidate.startsWith("_sync/")
+  ) {
+    return DEFAULT_STAGE_PREFIX;
+  }
+  return candidate;
 }
 
 function flatStageName(item) {
@@ -605,15 +775,36 @@ function roleRank(role) {
   }
 }
 
-async function multipartUploadFromR2(env, s3, item, size, partSize, expectedEtag = "") {
+async function multipartUploadFromR2(
+  env,
+  s3,
+  item,
+  size,
+  partSize,
+  expectedEtag = "",
+  fence = null,
+) {
   const uploadId = await s3.createMultipartUpload(item.stageKey, item);
   const parts = [];
+  const heartbeatIntervalMs = Math.max(1000, Math.floor(resolveLeaseTtlMs(env, fence || {}) / 3));
+  let lastFenceCheckMs = Date.now();
   try {
     const totalParts = Math.ceil(size / partSize);
     for (let partNumber = 1; partNumber <= totalParts; partNumber += 1) {
+      if (fence && partNumber > 1 && Date.now() - lastFenceCheckMs >= heartbeatIntervalMs) {
+        await verifySyncFence(env, s3, fence);
+        lastFenceCheckMs = Date.now();
+      }
       const offset = (partNumber - 1) * partSize;
       const length = Math.min(partSize, size - offset);
-      const data = await readR2ObjectRange(env, item.sourceKey, offset, length, expectedEtag);
+      const data = await readR2ObjectRange(
+        env,
+        item.sourceKey,
+        offset,
+        length,
+        size,
+        expectedEtag,
+      );
       const etag = await s3.uploadPart(item.stageKey, uploadId, partNumber, data);
       parts.push({ partNumber, etag });
     }
@@ -643,7 +834,12 @@ async function headR2Object(env, key) {
   return { size: object.size, etag: object.etag || "" };
 }
 
-async function readR2ObjectRange(env, key, offset, length, expectedEtag = "") {
+async function readR2ObjectFull(env, key, expectedSize, expectedEtag = "") {
+  const object = await env.GLOBAL_R2.get(key);
+  return verifyAndExtractR2Buffer(object, key, expectedSize, expectedSize, expectedEtag);
+}
+
+async function readR2ObjectRange(env, key, offset, length, expectedTotalSize, expectedEtag = "") {
   const options =
     length > 0
       ? {
@@ -651,13 +847,451 @@ async function readR2ObjectRange(env, key, offset, length, expectedEtag = "") {
         }
       : undefined;
   const object = await env.GLOBAL_R2.get(key, options);
+  return verifyAndExtractR2Buffer(object, key, expectedTotalSize, length, expectedEtag);
+}
+
+async function verifyAndExtractR2Buffer(
+  object,
+  key,
+  expectedTotalSize,
+  expectedSliceLength,
+  expectedEtag,
+) {
   if (!object) {
-    throw new Error(`R2 object disappeared while syncing: ${key}`);
+    throw new SupersededMirrorError(`R2 object disappeared while syncing: ${key}`);
   }
-  if (expectedEtag && object.etag && object.etag !== expectedEtag) {
-    throw new Error(`R2 object changed while syncing (${key}: expected ETag ${expectedEtag}, got ${object.etag}).`);
+  if (expectedEtag && object.etag !== expectedEtag) {
+    throw new SupersededMirrorError(
+      `R2 object changed while syncing (${key}: expected ETag ${expectedEtag}, got ${object.etag || "missing"}).`,
+    );
   }
-  return object.arrayBuffer();
+  if (typeof object.size === "number" && object.size !== expectedTotalSize) {
+    throw new SupersededMirrorError(
+      `R2 object size changed while syncing (${key}: expected ${expectedTotalSize}, got ${object.size}).`,
+    );
+  }
+  const buffer = await object.arrayBuffer();
+  if (buffer.byteLength !== expectedSliceLength) {
+    throw new SupersededMirrorError(
+      `R2 object byte length changed while syncing (${key}: expected ${expectedSliceLength}, got ${buffer.byteLength}).`,
+    );
+  }
+  return buffer;
+}
+
+export function activeSyncLeaseKey(env = {}) {
+  return withSecondaryPrefix(ACTIVE_SYNC_LEASE_KEY, env.SECONDARY_S3_PREFIX || "");
+}
+
+export async function acquireSyncLease(env, source, options = {}) {
+  assertR2Binding(env);
+  const syncId = requiredSyncId(options.syncId);
+  const nowMs = options.nowMs ?? Date.now();
+  const leaseTtlMs = resolveLeaseTtlMs(env, options);
+  await verifyR2ManifestCurrent(env, source.manifestSha256);
+
+  const s3 = createS3Client(env);
+  const current = await readActiveSyncLease(s3, env);
+
+  if (current.doc && current.expiresAtMs > nowMs) {
+    if (current.doc.syncId === syncId) {
+      await verifyR2ManifestCurrent(env, source.manifestSha256);
+      const refreshed = await writeActiveSyncLease(s3, env, {
+        syncId,
+        releaseTag: source.releaseTag,
+        manifestSha256: source.manifestSha256,
+        acquiredAt: current.doc.acquiredAt,
+        nowMs,
+        leaseTtlMs,
+      });
+      return confirmAcquiredLease(s3, env, refreshed, source.manifestSha256);
+    }
+
+    if (current.doc.manifestSha256 === source.manifestSha256) {
+      const holderTerminal = await isRecordedWorkflowTerminal(env, current.doc.syncId);
+      if (!holderTerminal) {
+        return {
+          acquired: false,
+          skipped: true,
+          reason: `Active sync ${current.doc.syncId} already holds unexpired lease for manifest ${source.manifestSha256}.`,
+          holder: current.doc,
+        };
+      }
+    }
+  }
+
+  await verifyR2ManifestCurrent(env, source.manifestSha256);
+  const written = await writeActiveSyncLease(s3, env, {
+    syncId,
+    releaseTag: source.releaseTag,
+    manifestSha256: source.manifestSha256,
+    nowMs,
+    leaseTtlMs,
+  });
+  return confirmAcquiredLease(s3, env, written, source.manifestSha256);
+}
+
+export async function verifyBeforeCommit(env, fence) {
+  const s3 = createS3Client(env);
+  return verifySyncFence(env, s3, fence);
+}
+
+export async function verifySyncFence(env, s3, fence) {
+  assertR2Binding(env);
+  const syncId = requiredSyncId(fence?.syncId);
+  const expectedManifestSha256 = String(fence?.expectedManifestSha256 || "");
+  if (!expectedManifestSha256) {
+    throw new NonRetryableMirrorError("Missing expectedManifestSha256 in sync fence.");
+  }
+
+  await verifyR2ManifestCurrent(env, expectedManifestSha256);
+
+  const nowMs = fence?.nowMs ?? Date.now();
+  const current = await readActiveSyncLease(s3, env);
+  if (!current.doc) {
+    throw new SupersededMirrorError(`Active sync lease is missing or corrupt for ${syncId}.`);
+  }
+  if (current.doc.syncId !== syncId) {
+    throw new SupersededMirrorError(
+      `Active sync lease moved from ${syncId} to ${current.doc.syncId}.`,
+    );
+  }
+  if (current.doc.manifestSha256 !== expectedManifestSha256) {
+    throw new SupersededMirrorError(
+      `Active sync lease manifest changed from ${expectedManifestSha256} to ${current.doc.manifestSha256}.`,
+    );
+  }
+  if (current.expiresAtMs <= nowMs) {
+    throw new SupersededMirrorError(
+      `Active sync lease expired at ${current.doc.leaseExpiresAt} for ${syncId}.`,
+    );
+  }
+
+  const leaseTtlMs = resolveLeaseTtlMs(env, fence);
+  if (current.expiresAtMs - nowMs <= Math.floor((leaseTtlMs * 3) / 4)) {
+    await verifyR2ManifestCurrent(env, expectedManifestSha256);
+    const refreshed = await writeActiveSyncLease(s3, env, {
+      syncId,
+      releaseTag: fence.releaseTag || current.doc.releaseTag || "",
+      manifestSha256: expectedManifestSha256,
+      acquiredAt: current.doc.acquiredAt,
+      nowMs,
+      leaseTtlMs,
+    });
+    const rechecked = await readActiveSyncLease(s3, env);
+    if (!rechecked.doc || rechecked.doc.syncId !== syncId) {
+      throw new SupersededMirrorError(
+        `Active sync lease for ${syncId} was preempted during TTL refresh.`,
+      );
+    }
+    return refreshed;
+  }
+
+  return current.doc;
+}
+
+export async function releaseSyncLease(env, options = {}) {
+  const syncId = String(options?.syncId || "");
+  if (!syncId) {
+    return { released: false, reason: "missing syncId" };
+  }
+  try {
+    const s3 = createS3Client(env);
+    const current = await readActiveSyncLease(s3, env);
+    if (!current.doc || current.doc.syncId !== syncId) {
+      return { released: false, reason: "lease not owned by syncId" };
+    }
+    await s3.deleteObject(activeSyncLeaseKey(env));
+    return { released: true };
+  } catch (error) {
+    console.warn(
+      JSON.stringify({
+        event: "secondary_sync_lease_release_failed",
+        syncId,
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    return { released: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+async function verifyR2ManifestCurrent(env, expectedManifestSha256) {
+  const manifestObject = await env.GLOBAL_R2.get("latest/manifest");
+  if (!manifestObject) {
+    throw new SupersededMirrorError("R2 latest/manifest disappeared during sync.");
+  }
+  const { manifestBytes } = await readManifestBytesAndText(manifestObject);
+  const currentSha256 = await sha256Hex(manifestBytes);
+  if (currentSha256 !== expectedManifestSha256) {
+    throw new SupersededMirrorError(
+      `R2 latest/manifest changed from ${expectedManifestSha256} to ${currentSha256}.`,
+    );
+  }
+  return currentSha256;
+}
+
+async function readManifestBytesAndText(manifestObject) {
+  if (typeof manifestObject.arrayBuffer === "function") {
+    const manifestBytes = new Uint8Array(await manifestObject.arrayBuffer());
+    const manifestText = new TextDecoder().decode(manifestBytes);
+    return { manifestBytes, manifestText };
+  }
+  const manifestText = await manifestObject.text();
+  return { manifestBytes: utf8(manifestText), manifestText };
+}
+
+async function readActiveSyncLease(s3, env) {
+  let raw;
+  try {
+    raw = await s3.getObjectText(activeSyncLeaseKey(env));
+  } catch (error) {
+    if (isS3NotFoundError(error)) {
+      return { exists: false, corrupt: false, doc: null, expiresAtMs: 0 };
+    }
+    throw error;
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { exists: true, corrupt: true, doc: null, expiresAtMs: 0 };
+  }
+
+  const expiresAtMs = Date.parse(String(parsed?.leaseExpiresAt || ""));
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    typeof parsed.syncId !== "string" ||
+    !parsed.syncId ||
+    typeof parsed.manifestSha256 !== "string" ||
+    !parsed.manifestSha256 ||
+    Number.isNaN(expiresAtMs)
+  ) {
+    return { exists: true, corrupt: true, doc: null, expiresAtMs: 0 };
+  }
+
+  return { exists: true, corrupt: false, doc: parsed, expiresAtMs };
+}
+
+async function writeActiveSyncLease(
+  s3,
+  env,
+  { syncId, releaseTag, manifestSha256, acquiredAt, nowMs, leaseTtlMs },
+) {
+  const leaseDoc = {
+    syncId,
+    releaseTag: releaseTag || "",
+    manifestSha256,
+    acquiredAt: acquiredAt || new Date(nowMs).toISOString(),
+    leaseExpiresAt: new Date(nowMs + leaseTtlMs).toISOString(),
+  };
+  await s3.putObject(activeSyncLeaseKey(env), utf8(JSON.stringify(leaseDoc, null, 2)), {
+    filename: "active-sync.json",
+    contentType: "application/json; charset=utf-8",
+    cacheControl: "no-store",
+  });
+  return leaseDoc;
+}
+
+async function confirmAcquiredLease(s3, env, written, expectedManifestSha256) {
+  const confirmed = await readActiveSyncLease(s3, env);
+  if (!confirmed.doc) {
+    throw new Error("Active sync lease could not be read back after write.");
+  }
+  if (confirmed.doc.syncId !== written.syncId) {
+    if (confirmed.doc.manifestSha256 === expectedManifestSha256) {
+      return {
+        acquired: false,
+        skipped: true,
+        reason: `Concurrent sync ${confirmed.doc.syncId} claimed lease for manifest ${expectedManifestSha256}.`,
+        holder: confirmed.doc,
+      };
+    }
+    throw new SupersededMirrorError(
+      `Sync lease for ${written.syncId} was preempted by ${confirmed.doc.syncId}.`,
+    );
+  }
+  return { acquired: true, skipped: false, lease: confirmed.doc };
+}
+
+async function isRecordedWorkflowTerminal(env, syncId) {
+  if (!env?.SECONDARY_MIRROR_WORKFLOW || !syncId) {
+    return false;
+  }
+  const instance = await getWorkflowIfExists(env, syncId);
+  if (!instance) {
+    return false;
+  }
+  try {
+    const status = await instance.status();
+    return isTerminalWorkflowState(normalizeWorkflowState(status));
+  } catch {
+    return false;
+  }
+}
+
+function requiredSyncId(value) {
+  const syncId = String(value || "").trim();
+  if (!syncId) {
+    throw new NonRetryableMirrorError("Missing syncId for secondary sync lease.");
+  }
+  return syncId;
+}
+
+function resolveLeaseTtlMs(env = {}, options = {}) {
+  return parsePositiveInteger(
+    options?.leaseTtlMs ?? env?.SECONDARY_SYNC_LEASE_TTL_MS,
+    DEFAULT_LEASE_TTL_MS,
+  );
+}
+
+function isS3NotFoundError(error) {
+  return String(error?.message || "").includes("HTTP 404");
+}
+
+const DISCOVERY_STEP = {
+  retries: { limit: 2, delay: "10 seconds", backoff: "linear" },
+  timeout: "2 minutes",
+};
+const UPLOAD_STEP = {
+  retries: { limit: 3, delay: "30 seconds", backoff: "exponential" },
+  timeout: "30 minutes",
+};
+const COMMIT_STEP = {
+  retries: { limit: 3, delay: "10 seconds", backoff: "linear" },
+  timeout: "15 minutes",
+};
+const HOUSEKEEPING_STEP = {
+  retries: { limit: 3, delay: "10 seconds", backoff: "linear" },
+  timeout: "10 minutes",
+};
+
+export async function runSecondarySyncWorkflow(env, event, step, guard = (fn) => fn()) {
+  const payload = event.payload || {};
+  const syncId = event.instanceId;
+
+  const source = await step.do("discover source manifest", DISCOVERY_STEP, () =>
+    guard(() =>
+      discoverSourceManifest(
+        env,
+        payload.releaseTag || "",
+        payload.expectedManifestSha256 || "",
+      ),
+    ),
+  );
+
+  let plan = decoratePlanWithStage(
+    buildObjectPlan(source.manifest, source.releaseTag, {
+      secondaryPrefix: env.SECONDARY_S3_PREFIX || "",
+      manifestSize: source.manifestSize,
+    }),
+    syncId,
+    env,
+  );
+
+  const leaseResult = await step.do("acquire sync lease", DISCOVERY_STEP, () =>
+    guard(() => acquireSyncLease(env, source, { syncId })),
+  );
+  if (leaseResult.skipped) {
+    return {
+      skipped: true,
+      reason: leaseResult.reason,
+      releaseTag: source.releaseTag,
+      manifestSha256: source.manifestSha256,
+      activeSyncId: leaseResult.holder?.syncId || "",
+      completedAt: new Date().toISOString(),
+    };
+  }
+
+  const fence = {
+    syncId,
+    releaseTag: source.releaseTag,
+    expectedManifestSha256: source.manifestSha256,
+  };
+
+  try {
+    plan = await step.do("snapshot source objects", DISCOVERY_STEP, () =>
+      guard(() => snapshotPlanSources(env, plan, source)),
+    );
+
+    const abandonedStageResult = await step.do(
+      "prune abandoned secondary staging",
+      HOUSEKEEPING_STEP,
+      () => guard(() => pruneAbandonedStageObjects(env, plan.stagePrefix)),
+    );
+
+    const uploadResults = [];
+    for (const item of plan.items) {
+      uploadResults.push(
+        await step.do(workflowStepName("upload", item), UPLOAD_STEP, () =>
+          guard(() =>
+            uploadObjectToStage(env, item, {
+              forceUpload: Boolean(payload.force),
+              fence,
+            }),
+          ),
+        ),
+      );
+    }
+
+    await step.do("verify manifest and lease before commit", DISCOVERY_STEP, () =>
+      guard(() => verifyBeforeCommit(env, fence)),
+    );
+
+    const commitResults = [];
+    for (const item of commitOrder(plan.items)) {
+      commitResults.push(
+        await step.do(workflowStepName("commit", item), COMMIT_STEP, () =>
+          guard(() => commitObjectToAliases(env, item, fence)),
+        ),
+      );
+    }
+
+    const cleanupResult = await step.do("cleanup secondary staging objects", HOUSEKEEPING_STEP, () =>
+      guard(() => cleanupStageObjects(env, plan.items, plan.stagePrefix)),
+    );
+
+    await step.do("release sync lease", HOUSEKEEPING_STEP, () => releaseSyncLease(env, fence));
+
+    return {
+      releaseTag: source.releaseTag,
+      manifestSha256: source.manifestSha256,
+      stagePrefix: plan.stagePrefix,
+      abandonedStageObjectsDeleted: abandonedStageResult.deleted.length,
+      abandonedMultipartUploadsAborted: abandonedStageResult.aborted.length,
+      uploaded: uploadResults.length,
+      committed: commitResults.reduce((count, result) => count + result.aliases.length, 0),
+      cleaned: cleanupResult.deleted.length,
+      completedAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    try {
+      await step.do("cleanup failed secondary staging objects", HOUSEKEEPING_STEP, () =>
+        guard(() => cleanupStageObjects(env, plan.items, plan.stagePrefix)),
+      );
+    } catch (cleanupError) {
+      console.error(
+        JSON.stringify({
+          event: "secondary_sync_failure_cleanup_failed",
+          stagePrefix: plan.stagePrefix,
+          error: cleanupError.message,
+        }),
+      );
+    }
+    await step.do("release failed sync lease", HOUSEKEEPING_STEP, () =>
+      releaseSyncLease(env, fence),
+    );
+    throw error;
+  }
+}
+
+function workflowStepName(prefix, item) {
+  const name = `${prefix} ${item.id}`;
+  if (name.length <= 180) {
+    return name;
+  }
+  return `${name.slice(0, 150)}-${item.id.length}`;
 }
 
 export function createS3Client(env) {
@@ -766,7 +1400,7 @@ export class S3Client {
   }
 
   async putObject(key, body, metadata) {
-    return this.request({
+    const response = await this.request({
       method: "PUT",
       key,
       headers: objectMetadataHeaders(metadata),
@@ -774,6 +1408,9 @@ export class S3Client {
       operation: "PUT",
       targetLabel: key,
     });
+    const xml = await response.text();
+    assertNoXmlError(xml, "PUT", key);
+    return response;
   }
 
   async createMultipartUpload(key, metadata) {
@@ -1290,6 +1927,26 @@ function sleepMs(ms) {
     return Promise.resolve();
   }
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function optionalPositiveInt(value) {
+  if (value === undefined || value === null || value === "") {
+    return null;
+  }
+  const parsed = typeof value === "number" ? value : Number.parseInt(String(value), 10);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    return null;
+  }
+  return parsed;
+}
+
+export function withSecondaryPrefix(key, prefix = "") {
+  const cleanPfx = cleanPrefix(prefix);
+  const cleanKey = String(key || "").replace(/^\/+/, "");
+  if (!cleanPfx) {
+    return cleanKey;
+  }
+  return cleanKey ? `${cleanPfx}/${cleanKey}` : cleanPfx;
 }
 
 function cleanPrefix(prefix) {
