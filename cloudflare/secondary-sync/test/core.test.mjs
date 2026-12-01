@@ -2,16 +2,24 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import {
   NonRetryableMirrorError,
+  SupersededMirrorError,
+  acquireSyncLease,
+  activeSyncLeaseKey,
   buildObjectPlan,
   cleanupStageObjects,
   commitObjectToAliases,
   commitOrder,
   decoratePlanWithStage,
   deriveReleaseTag,
+  discoverSourceManifest,
   handleApiRequest,
   pruneAbandonedStageObjects,
   reconcileSync,
+  releaseSyncLease,
+  runSecondarySyncWorkflow,
+  snapshotPlanSources,
   uploadObjectToStage,
+  verifySyncFence,
 } from "../src/core.js";
 
 const encoder = new TextEncoder();
@@ -455,36 +463,215 @@ test("retries transient S3 5xx and network errors per multipart part and dedupli
   assert.equal(createCalls, 1);
 });
 
-function fixtureManifest() {
+test("snapshotPlanSources fails fast on manifest size mismatch and aborts mid-sync R2 ETag mutation", async () => {
+  const manifest = fixtureManifest();
+  manifest.sources.windows.x64.contentLength = 999;
+  const mismatchEnv = fixtureEnv(fixtureR2Objects(manifest));
+  const mismatchSource = await discoverSourceManifest(mismatchEnv);
+  const mismatchPlan = decoratePlanWithStage(
+    buildObjectPlan(mismatchSource.manifest, mismatchSource.releaseTag, {
+      manifestSize: mismatchSource.manifestSize,
+    }),
+    "instance-mismatch",
+    mismatchEnv,
+  );
+  await assert.rejects(
+    () => snapshotPlanSources(mismatchEnv, mismatchPlan, mismatchSource),
+    (error) => error instanceof SupersededMirrorError && /mismatches manifest/.test(error.message),
+  );
+
+  const manifestV1 = fixtureManifest("5.11492.5");
+  const r2Objects = fixtureR2Objects(manifestV1, {
+    "latest/win-x64": { bytes: bytes("0123456789abcdef"), etag: '"v1-win"' },
+  });
+  let abortedCount = 0;
+  const s3 = createMockS3({
+    onUploadPart(partNumber) {
+      if (partNumber === 1) {
+        r2Objects.set("latest/win-x64", { bytes: bytes("fedcba9876543210"), etag: '"v2-win"' });
+      }
+      return null;
+    },
+    onAbortMultipart() {
+      abortedCount += 1;
+    },
+  });
+  globalThis.fetch = s3.fetch;
+
+  const env = fixtureEnv(r2Objects);
+  const source = await discoverSourceManifest(env);
+  const plan = await snapshotPlanSources(
+    env,
+    decoratePlanWithStage(
+      buildObjectPlan(source.manifest, source.releaseTag, { manifestSize: source.manifestSize }),
+      "sync-v1",
+      env,
+    ),
+    source,
+  );
+  const winItem = plan.items.find((entry) => entry.id === "win-x64");
+
+  await assert.rejects(
+    () =>
+      uploadObjectToStage(env, winItem, {
+        forceUpload: true,
+        singlePutMaxBytes: 8,
+        partSizeBytes: 8,
+        minPartSizeBytes: 1,
+      }),
+    (error) =>
+      error instanceof SupersededMirrorError &&
+      /expected ETag "v1-win", got "v2-win"/.test(error.message),
+  );
+  assert.equal(abortedCount, 1);
+  assert.equal(s3.objects.has(winItem.stageKey), false);
+});
+
+test("skips duplicate sync for same manifest, preempts older sync before commitOneAlias, and recovers expired lease", async () => {
+  const manifestV1 = fixtureManifest("5.11492.5");
+  const manifestV2 = fixtureManifest("6.0.0");
+  const r2Objects = fixtureR2Objects(manifestV1);
+  const s3 = createMockS3();
+  globalThis.fetch = s3.fetch;
+  const env = {
+    ...fixtureEnv(r2Objects),
+    SECONDARY_S3_PREFIX: "edge",
+    SECONDARY_SYNC_STAGE_PREFIX: "/",
+  };
+
+  const sourceV1 = await discoverSourceManifest(env);
+  const leaseV1 = await acquireSyncLease(env, sourceV1, { syncId: "sync-v1" });
+  assert.equal(leaseV1.acquired, true);
+
+  const duplicateV1 = await runSecondarySyncWorkflow(
+    env,
+    { instanceId: "sync-v1-dup", payload: {} },
+    inlineStep(),
+  );
+  assert.equal(duplicateV1.skipped, true);
+  assert.equal(duplicateV1.activeSyncId, "sync-v1");
+
+  const planV1 = await snapshotPlanSources(
+    env,
+    decoratePlanWithStage(
+      buildObjectPlan(sourceV1.manifest, sourceV1.releaseTag, { secondaryPrefix: "edge" }),
+      "sync-v1",
+      env,
+    ),
+    sourceV1,
+  );
+  const macV1 = planV1.items.find((item) => item.id === "mac");
+  await uploadObjectToStage(env, macV1, { forceUpload: true });
+
+  for (const [key, value] of fixtureR2Objects(manifestV2, { "latest/mac": "mac-dmg-v2" })) {
+    r2Objects.set(key, value);
+  }
+  const sourceV2 = await discoverSourceManifest(env);
+  await assert.rejects(
+    () => acquireSyncLease(env, sourceV1, { syncId: "sync-v1-late" }),
+    (error) => error instanceof SupersededMirrorError,
+  );
+
+  const leaseV2 = await acquireSyncLease(env, sourceV2, { syncId: "sync-v2" });
+  assert.equal(leaseV2.acquired, true);
+  s3.objects.set("edge/latest/mac", objectEntry("mac-dmg-v2"));
+
+  const fenceV1 = {
+    syncId: "sync-v1",
+    releaseTag: sourceV1.releaseTag,
+    expectedManifestSha256: sourceV1.manifestSha256,
+  };
+  await assert.rejects(
+    () => commitObjectToAliases(env, macV1, fenceV1),
+    (error) => error instanceof SupersededMirrorError,
+  );
+  assert.equal(text(s3.objects.get("edge/latest/mac").bytes), "mac-dmg-v2");
+  const releaseAttempt = await releaseSyncLease(env, { syncId: "sync-v1" });
+  assert.equal(releaseAttempt.released, false);
+
+  // Expire sync-v2 lease and verify full recovery + TTL refresh + slash-only stage prefix guard.
+  const leaseKey = activeSyncLeaseKey(env);
+  const t0 = Date.parse("2026-12-01T12:00:00.000Z");
+  s3.objects.set(
+    leaseKey,
+    objectEntry(
+      JSON.stringify({
+        ...leaseV2.lease,
+        leaseExpiresAt: "2020-01-01T00:30:00.000Z",
+      }),
+    ),
+  );
+  const reacquired = await acquireSyncLease(env, sourceV2, {
+    syncId: "sync-v2-recover",
+    nowMs: t0,
+    leaseTtlMs: 60_000,
+  });
+  const refreshed = await verifySyncFence(
+    env,
+    { getObjectText: (k) => s3.readText(k), putObject: (k, b) => s3.writeBytes(k, b) },
+    {
+      syncId: "sync-v2-recover",
+      releaseTag: sourceV2.releaseTag,
+      expectedManifestSha256: sourceV2.manifestSha256,
+      nowMs: t0 + 30_000,
+      leaseTtlMs: 60_000,
+    },
+  );
+  assert.equal(Date.parse(refreshed.leaseExpiresAt), t0 + 90_000);
+  assert.ok(reacquired.acquired);
+
+  s3.objects.set(
+    leaseKey,
+    objectEntry(JSON.stringify({ ...refreshed, leaseExpiresAt: "2020-01-01T00:30:00.000Z" })),
+  );
+  const completed = await runSecondarySyncWorkflow(
+    env,
+    { instanceId: "sync-v2-final", payload: {} },
+    inlineStep(),
+  );
+  assert.equal(completed.releaseTag, "claude-app-v6.0.0");
+  assert.equal(s3.objects.has("edge/latest/manifest"), true);
+  assert.equal(s3.objects.has(leaseKey), false);
+});
+
+function inlineStep() {
+  return {
+    async do(_name, _config, fn) {
+      return fn();
+    },
+  };
+}
+
+function fixtureManifest(version = "5.11492.5") {
   return {
     schemaVersion: 2,
     generatedAt: "2026-11-14T00:08:04Z",
     updateApiBase: "https://api.anthropic.com",
-    version: "5.11492.5",
+    version,
     sources: {
       macos: {
         universal: {
-          version: "5.11492.5",
+          version,
           assetName: "Claude-mac-universal.dmg",
         },
       },
       windows: {
         x64: {
-          version: "5.11492.5",
+          version,
           assetName: "Claude-win-x64.msix",
         },
         arm64: {
-          version: "5.11492.5",
+          version,
           assetName: "Claude-win-arm64.msix",
         },
       },
       linux: {
         x64: {
-          version: "5.11492.5",
+          version,
           assetName: "Claude-linux-x64.deb",
         },
         arm64: {
-          version: "5.11492.5",
+          version,
           assetName: "Claude-linux-arm64.deb",
         },
       },
@@ -503,8 +690,17 @@ function fixtureR2Objects(manifest, overrides = {}) {
       "latest/checksums": "checksums",
       "latest/manifest": JSON.stringify(manifest),
       ...overrides,
-    }).map(([key, value]) => [key, bytes(value)]),
+    }).map(([key, value]) => [key, normalizeR2Entry(value)]),
   );
+}
+
+function normalizeR2Entry(value) {
+  if (value && typeof value === "object" && !(value instanceof Uint8Array) && value.bytes) {
+    const raw = bytes(value.bytes);
+    return { bytes: raw, etag: value.etag || `"r2-${raw.byteLength}"` };
+  }
+  const raw = bytes(value);
+  return { bytes: raw, etag: `"r2-${text(raw).slice(0, 16)}-${raw.byteLength}"` };
 }
 
 function fixtureEnv(r2Objects) {
@@ -524,20 +720,33 @@ class MockR2Bucket {
     this.objects = objects;
   }
 
+  entry(key) {
+    const raw = this.objects.get(key);
+    if (!raw) {
+      return null;
+    }
+    if (raw instanceof Uint8Array) {
+      return { bytes: raw, etag: `"r2-${raw.byteLength}"` };
+    }
+    return raw;
+  }
+
   async head(key) {
-    const value = this.objects.get(key);
-    return value ? { size: value.byteLength } : null;
+    const found = this.entry(key);
+    return found ? { size: found.bytes.byteLength, etag: found.etag } : null;
   }
 
   async get(key, options = {}) {
-    const value = this.objects.get(key);
-    if (!value) {
+    const found = this.entry(key);
+    if (!found) {
       return null;
     }
+    const value = found.bytes;
     const range = options.range;
     const sliced = range ? value.slice(range.offset, range.offset + range.length) : value;
     return {
-      size: sliced.byteLength,
+      size: value.byteLength,
+      etag: found.etag,
       async arrayBuffer() {
         return sliced.slice(0);
       },
@@ -680,7 +889,19 @@ function createMockS3(options = {}) {
     return new Response(`unexpected ${method} ${url}`, { status: 500 });
   }
 
-  return { fetch, objects, uploads };
+  async function readText(key) {
+    const entry = objects.get(key);
+    if (!entry) {
+      throw new Error(`S3 GET ${key} failed with HTTP 404.`);
+    }
+    return text(entry.bytes);
+  }
+
+  async function writeBytes(key, value) {
+    objects.set(key, objectEntry(await bodyBytes(value)));
+  }
+
+  return { fetch, objects, uploads, readText, writeBytes };
 }
 
 function parseS3Path(pathname) {
