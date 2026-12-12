@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="https://claudeapp.agentsmirror.com"><img src="https://img.shields.io/badge/website-claudeapp.agentsmirror.com-D97757?logo=cloudflare&logoColor=white" alt="Website claudeapp.agentsmirror.com"></a>
-  <a href="https://claudeapp.agentsmirror.com"><img src="https://img.shields.io/endpoint?url=https://claudeapp.agentsmirror.com/stats/downloads.json" alt="R2 cumulative installer downloads"></a>
+  <a href="https://claudeapp.agentsmirror.com"><img src="https://img.shields.io/endpoint?url=https://claudeapp.agentsmirror.com/stats/downloads.json" alt="Cumulative installer downloads"></a>
   <a href="https://github.com/Wangnov/claude-app-mirror/releases/latest"><img src="https://img.shields.io/github/release-date/Wangnov/claude-app-mirror?label=updated&logo=github" alt="Latest update time"></a>
   <a href="https://github.com/Wangnov/claude-app-mirror/actions/workflows/mirror.yml"><img src="https://img.shields.io/github/actions/workflow/status/Wangnov/claude-app-mirror/mirror.yml?branch=main&label=mirror&logo=githubactions" alt="Mirror workflow"></a>
   <a href="https://github.com/Wangnov/claude-app-mirror/actions/workflows/mirror.yml"><img src="https://img.shields.io/badge/polling-every%2015%20minutes-2ea44f" alt="15 minute polling"></a>
@@ -26,7 +26,7 @@
 </p>
 
 <p align="center">
-  GitHub Release · Cloudflare R2 short links · macOS DMG · Windows MSIX · Linux deb · checksums · release manifest
+  GitHub Release · Regional download links · macOS DMG · Windows MSIX · Linux deb · checksums · release manifest
 </p>
 
 <p align="center">
@@ -48,7 +48,9 @@
 
 有时候你只是想下载 Claude 桌面应用的安装包，但官方链路在国内不配合：更新接口 `api.anthropic.com` 与安装包托管的 Google Cloud Storage（`downloads.claude.ai`）在中国大陆经常被墙或限速，导致下载缓慢、失败。
 
-`claude-app-mirror` 做的事情很窄：它不构建、不修改、不重打包 Claude，只把官方当前的桌面安装包拉下来，按版本探测结果发布到 GitHub Release，并同步一份到 Cloudflare R2 短链供国内下载。
+`claude-app-mirror` 做的事情很窄：它不构建、不修改、不重打包 Claude，只把官方当前的桌面安装包拉下来，按版本探测结果发布到 GitHub Release，并同步到 Cloudflare R2 和国内副镜像。
+
+通过 `claudeapp.agentsmirror.com/latest/*` 下载时，中国大陆请求会跳转到 IHEP 的临时签名链接，其他地区走 Cloudflare R2。安装包链接有效期为 10 分钟，清单和校验文件链接为 2 分钟。请保存原始短链，签名过期时从短链重新获取地址。续传前请先确认清单中的版本和文件哈希未变，下载后再核对 SHA-256。
 
 ## 镜像内容
 
@@ -128,7 +130,7 @@ Cloudflare Cron Worker 每 15 分钟触发一次 GitHub Actions 的 `Mirror Clau
 - 对落地的 `downloads.claude.ai` 产物做 HEAD，读取 `Content-Length`、`ETag`、`Last-Modified`
 - 与最新 Release 的 `release-manifest.json` 比对
 
-如果没有变化，workflow 在探测阶段结束，不下载、不发布重复 Release。若发现新版本，则下载五个安装包、生成校验和与 manifest，发布新的 GitHub Release，并同步到 R2。
+没有新版本时，工作流检查副镜像是否需要补同步。发现新版本后，工作流下载五个安装包、生成校验和与清单，发布到 GitHub Release 并同步到 R2。副镜像从 R2 复制安装包和校验文件，最后更新清单。
 
 ## 上游来源
 
@@ -157,7 +159,7 @@ Cloudflare Cron Worker 每 15 分钟触发一次 GitHub Actions 的 `Mirror Clau
 
 Sometimes you just want to download the Claude desktop app installer, but the official path is unreliable from mainland China: the update API (`api.anthropic.com`) and the Google Cloud Storage host that serves the installers (`downloads.claude.ai`) are frequently blocked or throttled there.
 
-`claude-app-mirror` keeps the job deliberately narrow. It does not build, modify, or repackage Claude. It downloads the current official desktop installers, publishes them as GitHub Release assets when the upstream fingerprints change, and mirrors a copy to Cloudflare R2 short links for users behind a slow link.
+`claude-app-mirror` keeps the job deliberately narrow. It does not build, modify, or repackage Claude. It downloads the current official desktop installers, publishes them as GitHub Release assets when the upstream fingerprints change, and mirrors a copy to Regional download links for users behind a slow link.
 
 ## Mirrored assets
 
@@ -237,7 +239,9 @@ Each run starts with a lightweight probe:
 - HEAD the resulting `downloads.claude.ai` artifacts for `Content-Length`, `ETag`, `Last-Modified`
 - Compare against the latest release's `release-manifest.json`
 
-If nothing changed, the workflow stops after the probe. If a new version appears, it downloads the five installers, writes checksums and a manifest, publishes a new GitHub Release, and syncs to R2.
+The workflow reconciles the secondary mirror even when the upstream version is unchanged. For a new version it publishes the five installers, checksums and manifest to GitHub Releases, then syncs R2. The secondary mirror copies the files from R2 and commits the manifest last.
+
+The short links redirect requests from mainland China to signed IHEP links. Other regions use Cloudflare R2. Installer links expire after 10 minutes and metadata links after 2 minutes. Reuse the short link after expiry. Before resuming, confirm that the manifest still lists the same version and file hash. Verify SHA-256 after the download finishes.
 
 ## Upstream sources
 
