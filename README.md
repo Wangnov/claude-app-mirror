@@ -50,7 +50,7 @@
 
 `claude-app-mirror` 做的事情很窄：它不构建、不修改、不重打包 Claude，只把官方当前的桌面安装包拉下来，按版本探测结果发布到 GitHub Release，并同步到 Cloudflare R2 和国内副镜像。
 
-通过 `claudeapp.agentsmirror.com/latest/*` 下载时，中国大陆请求会跳转到 IHEP 的临时签名链接，其他地区走 Cloudflare R2。安装包链接有效期为 10 分钟，清单和校验文件链接为 2 分钟。请保存原始短链，下载中断或签名过期时从短链重新获取地址。
+通过 `claudeapp.agentsmirror.com/latest/*` 下载时，中国大陆请求会跳转到 IHEP 的临时签名链接，其他地区走 Cloudflare R2。安装包链接有效期为 10 分钟，清单和校验文件链接为 2 分钟。请保存原始短链，签名过期时从短链重新获取地址。续传前请先确认清单中的版本和文件哈希未变，下载后再核对 SHA-256。
 
 ## 镜像内容
 
@@ -241,7 +241,7 @@ Each run starts with a lightweight probe:
 
 The workflow reconciles the secondary mirror even when the upstream version is unchanged. For a new version it publishes the five installers, checksums and manifest to GitHub Releases, then syncs R2. The secondary mirror copies the files from R2 and commits the manifest last.
 
-The short links redirect requests from mainland China to signed IHEP links. Other regions use Cloudflare R2. Installer links expire after 10 minutes and metadata links after 2 minutes. Keep the original short link and use it again to resume a download after expiry.
+The short links redirect requests from mainland China to signed IHEP links. Other regions use Cloudflare R2. Installer links expire after 10 minutes and metadata links after 2 minutes. Reuse the short link after expiry. Before resuming, confirm that the manifest still lists the same version and file hash. Verify SHA-256 after the download finishes.
 
 ## Upstream sources
 

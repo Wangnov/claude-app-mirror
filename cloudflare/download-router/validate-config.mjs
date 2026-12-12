@@ -26,6 +26,8 @@ assert.equal(
   "wrangler.jsonc must set GLOBAL_MIRROR_BASE_URL to https://claudeapp-r2.agentsmirror.com",
 );
 assert.equal(vars.SECONDARY_COUNTRY_CODES, "CN", "wrangler.jsonc must set SECONDARY_COUNTRY_CODES to CN");
+assert.equal(vars.SECONDARY_S3_SIGNED_URL_TTL_SECONDS, "600");
+assert.equal(vars.SECONDARY_S3_METADATA_TTL_SECONDS, "120");
 assert.equal(vars.TERMS_HOME_URL, "https://github.com/Wangnov/claude-app-mirror", "TERMS_HOME_URL must point to GitHub repo (root / on claudeapp is 404)");
 assert.equal(vars.TERMS_URL, "https://github.com/Wangnov/claude-app-mirror/blob/main/TERMS.md");
 assert.equal(vars.SOURCE_REPO_URL, "https://github.com/Wangnov/claude-app-mirror");
