@@ -159,7 +159,7 @@ Cloudflare Cron Worker 每 15 分钟触发一次 GitHub Actions 的 `Mirror Clau
 
 Sometimes you just want to download the Claude desktop app installer, but the official path is unreliable from mainland China: the update API (`api.anthropic.com`) and the Google Cloud Storage host that serves the installers (`downloads.claude.ai`) are frequently blocked or throttled there.
 
-`claude-app-mirror` keeps the job deliberately narrow. It does not build, modify, or repackage Claude. It downloads the current official desktop installers, publishes them as GitHub Release assets when the upstream fingerprints change, and mirrors a copy to Regional download links for users behind a slow link.
+`claude-app-mirror` keeps the job deliberately narrow. It does not build, modify, or repackage Claude. It downloads the current official desktop installers, publishes them as GitHub Release assets when the upstream fingerprints change, and copies them to Cloudflare R2 and a secondary mirror in mainland China.
 
 ## Mirrored assets
 
