@@ -54,10 +54,10 @@ for (const forbiddenToken of [
   );
 }
 
-// Validate TERMS.md anchor contract (#open-client-policy) and R6/IHEP accuracy.
+// Validate TERMS.md anchor contract (#open-client-policy) and provider-neutral terms.
 assert.match(termsMarkdown, /^## Open Client Policy$/m, "TERMS.md must contain exact '## Open Client Policy' heading for #open-client-policy anchor");
 assert.ok(!termsMarkdown.includes("公开通报"), "TERMS.md must not include '公开通报' wording");
-assert.ok(!termsMarkdown.includes("IHEP"), "TERMS.md must not claim CAS IHEP usage while secondary S3 is unconfigured");
+assert.ok(!termsMarkdown.includes("IHEP"), "Keep provider details in the download guide and out of the service terms");
 
 // Validate Zone Single Redirect Rule stays in sync with BLOCKED_UA_SUBSTRINGS and within 4KB limit.
 assert.equal(redirectRule.enabled, true, "redirect rule must be enabled");
@@ -209,7 +209,7 @@ for (const [path, filename, contentType] of installerCases) {
   assert.equal(cnHead.points.length, 0);
 }
 
-// Phase 1 posture (no SECONDARY_S3_* secrets): CN requests safely fall back to global R2 302.
+// Deployments without SECONDARY_S3_* secrets: CN requests safely fall back to global R2 302.
 {
   const cnNoSec = await run("/latest/mac", { country: "CN", secondary: false, headers: { "User-Agent": "curl/8.13.0" } });
   assert.equal(cnNoSec.status, 302);
